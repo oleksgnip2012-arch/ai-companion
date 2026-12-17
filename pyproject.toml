@@ -1,0 +1,22 @@
+[project]
+name = "ai-companion"
+version = "1.0.0"
+description = "AI Companion — чат с ИИ-персонажем на Flet и Google Gemini"
+requires-python = ">=3.11"
+dependencies = [
+    "flet==1.1.4",
+    "google-genai>=1.0.0",
+]
+
+[tool.flet]
+org = "com.aicompanion"
+product = "AI Companion"
+company = "AI Companion"
+copyright = "Copyright (C) 2026"
+
+[tool.flet.app]
+path = "."
+
+[tool.flet.splash]
+color = "#0B0B14"
+dark_color = "#0B0B14"
