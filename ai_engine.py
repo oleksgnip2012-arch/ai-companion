@@ -8,12 +8,22 @@ AIError с понятным пользователю текстом, чтобы 
 from __future__ import annotations
 
 import mimetypes
+import os
 import random
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+# На Android в собранном APK у Python нет системных SSL-сертификатов — подсовываем пакет certifi.
+try:
+    import certifi
+
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
+except Exception:  # noqa: BLE001
+    pass
 
 from google import genai
 from google.genai import types
@@ -94,24 +104,29 @@ def _client(api_key: str) -> genai.Client:
 
 
 def _humanize(e: Exception) -> str:
-    """Переводит исключения SDK в понятные русские сообщения."""
+    """Переводит исключения SDK в понятные русские сообщения (+ технические детали для диагностики)."""
     msg = str(e)
     low = msg.lower()
+    tech = f" [{type(e).__name__}: {msg[:160]}]"
     if "api key not valid" in low or "api_key_invalid" in low or "401" in low or "unauthenticated" in low:
-        return "API-ключ не подходит. Проверь его во вкладке «Профиль»."
+        return "API-ключ не подходит. Проверь его во вкладке «Профиль»." + tech
+    if "429" in low or "quota" in low or "resource_exhausted" in low:
+        return "Превышен лимит запросов Gemini. Подожди минуту и попробуй снова." + tech
+    if "location is not supported" in low or "user location" in low:
+        return "Gemini API недоступен в твоём регионе (попробуй VPN)." + tech
     if "permission" in low or "403" in low:
-        return "Нет доступа к API Gemini: проверь ключ, его права и доступность сервиса в твоём регионе."
-    if "429" in low or "quota" in low or "resource_exhausted" in low or "rate" in low and "limit" in low:
-        return "Превышен лимит запросов Gemini. Подожди минуту и попробуй снова."
+        return "Нет доступа к API Gemini: проверь ключ и его права." + tech
     if "404" in low or "not found" in low:
-        return "Модель не найдена. Выбери другую модель во вкладке «Профиль»."
+        return "Модель не найдена. Измени модель во вкладке «Профиль»." + tech
+    if "certificate" in low or "ssl" in low:
+        return "Ошибка SSL-сертификата при соединении с Google." + tech
     if "timeout" in low or "timed out" in low:
-        return "Сервер долго не отвечает. Попробуй ещё раз."
-    if any(w in low for w in ("connect", "network", "name or service", "unreachable", "ssl")):
-        return "Нет соединения с интернетом или с сервером Gemini."
+        return "Сервер долго не отвечает. Попробуй ещё раз." + tech
+    if any(w in low for w in ("connect", "network", "name or service", "unreachable", "resolution")):
+        return "Не удалось соединиться с серверами Google." + tech
     if "safety" in low or "blocked" in low:
-        return "Gemini отклонил запрос из-за ограничений безопасности."
-    return f"Ошибка ИИ: {msg[:200]}"
+        return "Gemini отклонил запрос из-за ограничений безопасности." + tech
+    return "Ошибка ИИ." + tech
 
 
 def check_key(api_key: str, model: str) -> tuple[bool, str]:
