@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "flet==1.1.4",
     "google-genai>=1.0.0",
+    "certifi",
 ]
 
 [tool.flet]
@@ -16,6 +17,10 @@ copyright = "Copyright (C) 2026"
 
 [tool.flet.app]
 path = "."
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
 
 [tool.flet.splash]
 color = "#0B0B14"
