@@ -47,6 +47,12 @@ WALLPAPERS: list[tuple[str, list[str]]] = [
     ("Графит", ["#0E0E10", "#1A1A22", "#26262F"]),
 ]
 
+# Декор для пузырей (обычные эмодзи по углам): (верх-слева, верх-справа, низ-слева, низ-справа)
+DECOR_AI = ("💣", "🌸☕", "", "✨")
+DECOR_ME = ("⛓️", "⚙️🌼", "🥐", "")
+BUBBLE_AI = ["#A56BFF", "#5B2BD6"]     # фиолетовый градиент (ответы ИИ)
+BUBBLE_ME = ["#FFA23C", "#DE531A"]     # оранжевый градиент (твои сообщения)
+
 PRESET_TAGS = ["смех", "грусть", "любовь", "злость", "флирт", "удивление", "обида", "радость"]
 REACTIONS = ["❤️", "😂", "👍", "😢", "😡", "🔥"]
 
@@ -326,11 +332,6 @@ class App:
         if self.s.get("api_key"):
             p.run_task(self.maybe_checkin)
 
-    def set_nav_visible(self, visible: bool) -> None:
-        """Пока открыта клавиатура, нижнее меню скрыто — больше места для чата."""
-        self.nav.visible = visible
-        self.page.update()
-
     async def on_nav(self, e) -> None:
         self.tab = int(e.control.selected_index)
         self.render_tab()
@@ -366,8 +367,7 @@ class App:
             hint_text="Напиши сообщение…", hint_style=ft.TextStyle(color=MUTED), color=TEXT,
             multiline=True, min_lines=1, max_lines=4, expand=True, filled=True, bgcolor=SURFACE2,
             border_radius=22, border_color="transparent", focused_border_color=CYAN,
-            content_padding=ft.Padding.symmetric(horizontal=16, vertical=10), on_submit=self.on_send,
-            on_focus=lambda e: self.set_nav_visible(False), on_blur=lambda e: self.set_nav_visible(True))
+            content_padding=ft.Padding.symmetric(horizontal=16, vertical=10), on_submit=self.on_send)
         self.attach_row = ft.Container(visible=False)
 
         # --- обычная шапка ---
@@ -479,6 +479,7 @@ class App:
         mid = m["id"]
         mine = m["role"] == "user"
         kind = m["kind"]
+        decor = self.s.get("bubble_style", "decor") == "decor" and kind != "sticker"
         inner: list[ft.Control] = []
 
         if kind == "sticker":
@@ -497,22 +498,45 @@ class App:
             # selectable=False: иначе длинное нажатие перехватывается выделением текста
             inner.append(ft.Text(m["content"], color="#fff" if mine else TEXT, size=15))
 
-        foot = [ft.Text(hhmm(m["ts"]), size=10, color=ft.Colors.with_opacity(0.7, "#fff" if mine else MUTED))]
+        foot = [ft.Text(hhmm(m["ts"]), size=10, color=ft.Colors.with_opacity(0.7, "#fff" if (mine or decor) else MUTED))]
         if m["edited"]:
-            foot.insert(0, ft.Text("изм.", size=10, italic=True, color=ft.Colors.with_opacity(0.7, "#fff" if mine else MUTED)))
+            foot.insert(0, ft.Text("изм.", size=10, italic=True, color=ft.Colors.with_opacity(0.7, "#fff" if (mine or decor) else MUTED)))
         inner.append(ft.Row(foot, spacing=6, alignment=ft.MainAxisAlignment.END, tight=True))
 
         is_sticker = kind == "sticker"
-        box = ft.Container(
-            content=ft.Column(inner, spacing=4, tight=True, horizontal_alignment=ft.CrossAxisAlignment.START),
-            padding=0 if is_sticker else ft.Padding.symmetric(horizontal=12, vertical=8),
-            border_radius=ft.BorderRadius(18, 18, 4 if mine else 18, 18 if mine else 4),
-            gradient=None if (is_sticker or not mine) else ft.LinearGradient(
-                begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT, colors=[PINK, PURPLE]),
-            bgcolor=None if (is_sticker or mine) else ft.Colors.with_opacity(0.92, SURFACE2),
-            border=None if (is_sticker or mine) else ft.Border.all(1, ft.Colors.with_opacity(0.35, CYAN)),
-            margin=ft.Margin.only(left=0 if not mine else 40, right=40 if not mine else 0),
-        )
+        radius = ft.BorderRadius(18, 18, 4 if mine else 18, 18 if mine else 4)
+        pad = 0 if is_sticker else ft.Padding.symmetric(horizontal=12, vertical=8)
+        if decor:
+            # «декоративный» пузырь: яркий градиент, светлая рамка, мягкое свечение и эмодзи по углам
+            cols = BUBBLE_ME if mine else BUBBLE_AI
+            box = ft.Container(
+                content=ft.Column(inner, spacing=4, tight=True, horizontal_alignment=ft.CrossAxisAlignment.START),
+                padding=pad, border_radius=radius,
+                gradient=ft.LinearGradient(begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT, colors=cols),
+                border=ft.Border.all(1.2, ft.Colors.with_opacity(0.6, "#FFFFFF")),
+                shadow=ft.BoxShadow(blur_radius=14, color=ft.Colors.with_opacity(0.35, cols[0])),
+            )
+            tl, tr, bl, br = DECOR_ME if mine else DECOR_AI
+            kids: list[ft.Control] = [ft.Container(box, padding=ft.Padding.symmetric(horizontal=9, vertical=11))]
+            if tl:
+                kids.append(ft.Text(tl, size=18, left=0, top=0))
+            if tr:
+                kids.append(ft.Text(tr, size=18, right=0, top=0))
+            if bl:
+                kids.append(ft.Text(bl, size=18, left=0, bottom=0))
+            if br:
+                kids.append(ft.Text(br, size=16, right=0, bottom=0))
+            body: ft.Control = ft.Stack(kids)
+        else:
+            body = ft.Container(
+                content=ft.Column(inner, spacing=4, tight=True, horizontal_alignment=ft.CrossAxisAlignment.START),
+                padding=pad, border_radius=radius,
+                gradient=None if (is_sticker or not mine) else ft.LinearGradient(
+                    begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT, colors=[PINK, PURPLE]),
+                bgcolor=None if (is_sticker or mine) else ft.Colors.with_opacity(0.92, SURFACE2),
+                border=None if (is_sticker or mine) else ft.Border.all(1, ft.Colors.with_opacity(0.35, CYAN)),
+            )
+        box = ft.Container(content=body, margin=ft.Margin.only(left=0 if not mine else 30, right=30 if not mine else 0))
         parts: list[ft.Control] = [box]
         if m["reaction"]:  # реакция — маленькая «таблетка» под баббллом
             parts.append(ft.Container(
@@ -1269,6 +1293,14 @@ class App:
                 ft.Text("Загрузи свой .ttf/.otf — он применится ко всему приложению.", color=MUTED, size=12), font_label,
                 ft.Row([self.neon_button("Загрузить шрифт", pick_font, ft.Icons.FONT_DOWNLOAD, PURPLE, expand=True),
                         ft.OutlinedButton("Сбросить", on_click=reset_font)], spacing=8)], ft.Icons.TEXT_FIELDS),
+            self.card("Стиль пузырей", [
+                ft.Dropdown(value=s.get("bubble_style", "decor"), label="Оформление сообщений",
+                            options=[ft.DropdownOption(key="decor", text="Декоративные (по умолчанию)"),
+                                     ft.DropdownOption(key="neon", text="Простой неон")],
+                            on_select=lambda e: (s.__setitem__("bubble_style", e.control.value), self.save()),
+                            border_radius=12, filled=True, bgcolor=SURFACE2),
+                ft.Text("Фиолетовые пузыри у ИИ, оранжевые у тебя, с эмодзи-украшениями по углам. "
+                        "Изменение применится при возврате в чат.", color=MUTED, size=12)], ft.Icons.CHAT_BUBBLE),
             self.card("Обои чата", [swatches,
                                     self.neon_button("Своя картинка", pick_wall, ft.Icons.WALLPAPER, PURPLE)], ft.Icons.WALLPAPER),
             self.card("Пак стикеров", [stickers_col,
