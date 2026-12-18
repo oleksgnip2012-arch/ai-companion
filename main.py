@@ -13,6 +13,7 @@ main.py — AI Companion: мобильный чат с ИИ-персонажем
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import time
 from datetime import datetime
@@ -47,7 +48,15 @@ WALLPAPERS: list[tuple[str, list[str]]] = [
 ]
 
 PRESET_TAGS = ["смех", "грусть", "любовь", "злость", "флирт", "удивление", "обида", "радость"]
-REACTIONS = ["❤️", "😂", "👍", "😢", "🔥"]
+REACTIONS = ["❤️", "😂", "👍", "😢", "😡", "🔥"]
+
+# Модели: лёгкие реже «заняты» и имеют более высокие лимиты.
+MODEL_CHOICES = [
+    ("gemini-3.5-flash-lite", "3.5 Flash-Lite — быстрая, редко занята (рекомендуется)"),
+    ("gemini-3.1-flash-lite", "3.1 Flash-Lite — самая лёгкая"),
+    ("gemini-3.6-flash", "3.6 Flash — умнее"),
+    ("gemini-3.8-flash", "3.8 Flash — самая умная, но часто занята"),
+]
 
 PSY_LIST = list(PSYCHOTYPES.keys())
 HUMOR_LIST = list(HUMOR_LEVELS.keys())
@@ -80,7 +89,13 @@ class App:
         self.checked_in = False           # «как дела?» уже отправляли в этой сессии
         self.tab = 0
         self.picker = ft.FilePicker()
+        self.clipboard = ft.Clipboard()
         page.services.append(self.picker)
+        page.services.append(self.clipboard)
+        self.selected: set[int] = set()                 # выбранные сообщения (режим выделения)
+        self.sel_refs: dict[int, tuple] = {}            # id -> (обёртка баббла, кружок-галочка)
+        self._img_cache: dict[str, bytes] = {}
+        self.empty_ph: ft.Control | None = None
 
     # ------------------------------------------------------------------ утилиты
     def save(self) -> None:
@@ -106,14 +121,64 @@ class App:
         p.theme = theme
         p.dark_theme = theme
 
+    # ---- картинки: читаем файл и отдаём БАЙТАМИ (надёжно на любой платформе, без путей/assets) ----
+    def img_data(self, rel: str) -> bytes | None:
+        if not rel:
+            return None
+        if rel in self._img_cache:
+            return self._img_cache[rel]
+        try:
+            data = (db.ASSETS_DIR / rel).read_bytes()
+        except OSError:
+            return None
+        if len(self._img_cache) > 40:
+            self._img_cache.clear()
+        self._img_cache[rel] = data
+        return data
+
+    def pic(self, rel: str, **kw) -> ft.Image | None:
+        data = self.img_data(rel)
+        return ft.Image(src=data, **kw) if data else None
+
+    def guarded(self, fn):
+        """Оборачивает обработчик: ошибка показывается всплывашкой, а не теряется молча."""
+        if asyncio.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def aw(*a, **k):
+                try:
+                    return await fn(*a, **k)
+                except Exception as ex:  # noqa: BLE001
+                    self.snack(f"Ошибка: {str(ex)[:140]}", True)
+            return aw
+
+        @functools.wraps(fn)
+        def sw(*a, **k):
+            try:
+                return fn(*a, **k)
+            except Exception as ex:  # noqa: BLE001
+                self.snack(f"Ошибка: {str(ex)[:140]}", True)
+        return sw
+
+    async def import_picked(self, f, subdir: str, prefix: str) -> str:
+        """Сохраняет выбранный в галерее файл в папку приложения (по пути или из байтов)."""
+        if f.path and Path(f.path).exists():
+            return await asyncio.to_thread(db.import_file, f.path, subdir, prefix)
+        if f.bytes:
+            ext = Path(f.name or "x.jpg").suffix.lower() or ".jpg"
+            return await asyncio.to_thread(db.import_bytes, bytes(f.bytes), subdir, ext, prefix)
+        raise RuntimeError("не удалось получить файл из галереи")
+
     def avatar(self, who: str, radius: int = 18) -> ft.Control:
         """Аватар ИИ или пользователя (картинка или буква на градиенте)."""
         src = self.s.get("ai_avatar" if who == "ai" else "user_avatar") or ""
         name = self.s.get("ai_name") if who == "ai" else (self.s.get("user_name") or "Я")
-        if src and (db.ASSETS_DIR / src).exists():
-            return ft.CircleAvatar(foreground_image_src=src, radius=radius, bgcolor=SURFACE2)
+        data = self.img_data(src)
+        d = radius * 2
+        if data:
+            return ft.Container(width=d, height=d, border_radius=radius, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                                content=ft.Image(src=data, width=d, height=d, fit=ft.BoxFit.COVER))
         return ft.Container(
-            width=radius * 2, height=radius * 2, border_radius=radius,
+            width=d, height=d, border_radius=radius,
             alignment=ft.Alignment.CENTER,
             gradient=ft.LinearGradient(
                 begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT,
@@ -272,9 +337,10 @@ class App:
     # ============================================================== ЧАТ
     def wallpaper_layer(self) -> ft.Control:
         wp = self.s.get("wallpaper") or {}
-        if wp.get("type") == "image" and wp.get("src") and (db.ASSETS_DIR / wp["src"]).exists():
+        data = self.img_data(wp.get("src", "")) if wp.get("type") == "image" else None
+        if data:
             return ft.Stack([
-                ft.Image(src=wp["src"], fit=ft.BoxFit.COVER, expand=True),
+                ft.Image(src=data, fit=ft.BoxFit.COVER, expand=True),
                 ft.Container(expand=True, bgcolor=ft.Colors.with_opacity(0.5, "#000000")),
             ], expand=True)
         idx = int(wp.get("idx", 0)) % len(WALLPAPERS)
@@ -282,7 +348,9 @@ class App:
             begin=ft.Alignment.TOP_CENTER, end=ft.Alignment.BOTTOM_CENTER, colors=WALLPAPERS[idx][1]))
 
     def build_chat(self) -> ft.Control:
-        self.msg_list = ft.ListView(expand=True, spacing=6, padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+        self.selected.clear()
+        self.sel_refs.clear()
+        self.msg_list = ft.ListView(expand=True, spacing=4, padding=ft.Padding.symmetric(horizontal=8, vertical=8),
                                     auto_scroll=True)
         self.status_text = ft.Text("в сети", size=12, color=CYAN)
         self.close_text = ft.Text("", size=12, color=PINK, weight=ft.FontWeight.BOLD)
@@ -294,7 +362,8 @@ class App:
             content_padding=ft.Padding.symmetric(horizontal=16, vertical=10), on_submit=self.on_send)
         self.attach_row = ft.Container(visible=False)
 
-        header = ft.Container(
+        # --- обычная шапка ---
+        self.header = ft.Container(
             bgcolor=ft.Colors.with_opacity(0.92, SURFACE), padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             content=ft.Row([
                 self.avatar("ai", 20),
@@ -313,7 +382,24 @@ class App:
             ], spacing=10),
         )
 
-        input_bar = ft.Container(
+        # --- шапка режима выделения (как в Telegram) ---
+        self.sel_count = ft.Text("", size=17, weight=ft.FontWeight.BOLD, color=TEXT, expand=True)
+        self.btn_copy = ft.IconButton(ft.Icons.CONTENT_COPY, icon_color=TEXT, tooltip="Копировать", on_click=self.sel_copy)
+        self.btn_edit = ft.IconButton(ft.Icons.EDIT, icon_color=CYAN, tooltip="Изменить", on_click=self.sel_edit)
+        self.btn_del = ft.IconButton(ft.Icons.DELETE, icon_color=DANGER, tooltip="Удалить", on_click=self.sel_delete)
+        self.sel_header = ft.Container(
+            visible=False, bgcolor=SURFACE, padding=ft.Padding.symmetric(horizontal=6, vertical=6),
+            content=ft.Row([ft.IconButton(ft.Icons.CLOSE, icon_color=TEXT, tooltip="Отмена", on_click=self.exit_selection),
+                            self.sel_count, self.btn_copy, self.btn_edit, self.btn_del], spacing=0))
+
+        # --- панель реакций (появляется, когда выбрано одно сообщение ИИ) ---
+        self.react_row = ft.Row([], spacing=0, tight=True)
+        self.react_bar = ft.Container(
+            visible=False, alignment=ft.Alignment.CENTER, padding=ft.Padding.only(top=6, bottom=14),
+            content=ft.Container(bgcolor=SURFACE2, border_radius=30, padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                                 border=ft.Border.all(1, ft.Colors.with_opacity(0.4, CYAN)), content=self.react_row))
+
+        self.input_bar = ft.Container(
             bgcolor=ft.Colors.with_opacity(0.92, SURFACE), padding=ft.Padding.only(left=6, right=6, top=6, bottom=8),
             content=ft.Column([
                 self.attach_row,
@@ -346,7 +432,7 @@ class App:
         self.reload_messages()
         return ft.Stack([
             self.wallpaper_layer(),
-            ft.Column([header, self.msg_list, input_bar], spacing=0, expand=True),
+            ft.Column([self.header, self.sel_header, self.msg_list, self.react_bar, self.input_bar], spacing=0, expand=True),
             self.disclaimer,
         ], expand=True)
 
@@ -367,23 +453,30 @@ class App:
     # ------------------------------------------------------------ сообщения
     def reload_messages(self) -> None:
         self.msg_list.controls.clear()
-        msgs = db.get_messages()
+        self.sel_refs.clear()
+        self.empty_ph = None
+        msgs = db.get_messages(120)
         if not msgs:
-            self.msg_list.controls.append(ft.Container(
+            self.empty_ph = ft.Container(
                 alignment=ft.Alignment.CENTER, padding=40,
-                content=ft.Text("Здесь пока пусто. Напиши первое сообщение 💬", color=MUTED, text_align=ft.TextAlign.CENTER)))
+                content=ft.Text("Здесь пока пусто. Напиши первое сообщение 💬", color=MUTED, text_align=ft.TextAlign.CENTER))
+            self.msg_list.controls.append(self.empty_ph)
         for m in msgs:
             self.msg_list.controls.append(self.bubble(m))
 
     def bubble(self, m: dict) -> ft.Control:
+        """Один баббл. Оборачивается в контейнер, который умеет подсвечиваться и показывать галочку."""
+        mid = m["id"]
         mine = m["role"] == "user"
         kind = m["kind"]
         inner: list[ft.Control] = []
 
-        if kind == "sticker" and m["media"] and (db.ASSETS_DIR / m["media"]).exists():
-            inner.append(ft.Image(src=m["media"], width=140, height=140, fit=ft.BoxFit.CONTAIN))
-        elif kind == "image" and m["media"] and (db.ASSETS_DIR / m["media"]).exists():
-            inner.append(ft.Image(src=m["media"], width=220, border_radius=12, fit=ft.BoxFit.COVER))
+        if kind == "sticker":
+            im = self.pic(m["media"], width=140, height=140, fit=ft.BoxFit.CONTAIN)
+            inner.append(im or ft.Text("🖼️ стикер недоступен", color=MUTED, size=12))
+        elif kind == "image":
+            im = self.pic(m["media"], width=220, border_radius=12, fit=ft.BoxFit.COVER)
+            inner.append(im or ft.Text("📷 фото недоступно", color=MUTED, size=12))
         elif kind == "video":
             inner.append(ft.Container(
                 width=220, height=70, border_radius=12, bgcolor=ft.Colors.with_opacity(0.25, "#000"),
@@ -391,13 +484,12 @@ class App:
                                 ft.Text("Видео отправлено", color="#fff", size=13)],
                                alignment=ft.MainAxisAlignment.CENTER)))
         if m["content"] and kind != "sticker":
-            inner.append(ft.Text(m["content"], color="#fff" if mine else TEXT, size=15, selectable=True))
+            # selectable=False: иначе длинное нажатие перехватывается выделением текста
+            inner.append(ft.Text(m["content"], color="#fff" if mine else TEXT, size=15))
 
         foot = [ft.Text(hhmm(m["ts"]), size=10, color=ft.Colors.with_opacity(0.7, "#fff" if mine else MUTED))]
         if m["edited"]:
-            foot.insert(0, ft.Text("изм.", size=10, italic=True, color=MUTED))
-        if m["reaction"]:
-            foot.insert(0, ft.Text(m["reaction"], size=13))
+            foot.insert(0, ft.Text("изм.", size=10, italic=True, color=ft.Colors.with_opacity(0.7, "#fff" if mine else MUTED)))
         inner.append(ft.Row(foot, spacing=6, alignment=ft.MainAxisAlignment.END, tight=True))
 
         is_sticker = kind == "sticker"
@@ -409,15 +501,49 @@ class App:
                 begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT, colors=[PINK, PURPLE]),
             bgcolor=None if (is_sticker or mine) else ft.Colors.with_opacity(0.92, SURFACE2),
             border=None if (is_sticker or mine) else ft.Border.all(1, ft.Colors.with_opacity(0.35, CYAN)),
-            on_long_press=lambda e, mm=m: self.show_msg_actions(mm),
             margin=ft.Margin.only(left=0 if not mine else 40, right=40 if not mine else 0),
         )
+        parts: list[ft.Control] = [box]
+        if m["reaction"]:  # реакция — маленькая «таблетка» под баббллом
+            parts.append(ft.Container(
+                content=ft.Text(m["reaction"], size=14), bgcolor=SURFACE2, border_radius=12,
+                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                border=ft.Border.all(1, ft.Colors.with_opacity(0.4, CYAN)),
+                margin=ft.Margin.only(left=10 if not mine else 0, right=10 if mine else 0)))
+        core = ft.Column(parts, spacing=2, tight=True,
+                         horizontal_alignment=ft.CrossAxisAlignment.END if mine else ft.CrossAxisAlignment.START)
+
         row: list[ft.Control] = [] if mine else [self.avatar("ai", 14)]
         # expand=True + alignment: контейнер занимает всю ширину, а сам баббл ужимается по тексту и переносит строки
-        row.append(ft.Container(content=box, expand=True,
+        row.append(ft.Container(content=core, expand=True,
                                 alignment=ft.Alignment.CENTER_RIGHT if mine else ft.Alignment.CENTER_LEFT))
-        return ft.Row(row, alignment=ft.MainAxisAlignment.END if mine else ft.MainAxisAlignment.START,
-                      vertical_alignment=ft.CrossAxisAlignment.END, spacing=6)
+        msg_row = ft.Row(row, alignment=ft.MainAxisAlignment.END if mine else ft.MainAxisAlignment.START,
+                         vertical_alignment=ft.CrossAxisAlignment.END, spacing=6)
+
+        check = ft.Container(width=24, height=24, border_radius=12, alignment=ft.Alignment.CENTER, visible=False,
+                             border=ft.Border.all(2, MUTED))
+        wrapper = ft.Container(
+            content=ft.Row([check, ft.Container(msg_row, expand=True)], spacing=6,
+                           vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            border_radius=12, padding=ft.Padding.symmetric(horizontal=2, vertical=2),
+            on_click=lambda e, i=mid: self.on_msg_tap(i),
+            on_long_press=lambda e, i=mid: self.on_msg_long(i),
+        )
+        self.sel_refs[mid] = (wrapper, check)
+        self.paint(mid)
+        return wrapper
+
+    def replace_bubble(self, mid: int) -> None:
+        """Перерисовывает один баббл на месте (без перезагрузки всей ленты)."""
+        m = db.get_message(mid)
+        old = self.sel_refs.get(mid)
+        if not m or not old:
+            return
+        try:
+            i = self.msg_list.controls.index(old[0])
+        except ValueError:
+            return
+        self.msg_list.controls[i] = self.bubble(m)
 
     def note(self, text: str) -> None:
         """Системная заметка в ленте (не сохраняется и не уходит в модель)."""
@@ -429,83 +555,203 @@ class App:
         self.page.update()
 
     def add_bubble(self, m: dict) -> None:
-        # убираем заглушку «пусто»
-        if self.msg_list.controls and not isinstance(self.msg_list.controls[0], ft.Row) \
-                and len(db.get_messages(2)) <= 1:
-            self.msg_list.controls.clear()
+        if self.empty_ph is not None and self.empty_ph in self.msg_list.controls:
+            self.msg_list.controls.remove(self.empty_ph)
+            self.empty_ph = None
         self.msg_list.controls.append(self.bubble(m))
         self.page.update()
 
-    # ------------------------------------------------------- действия над сообщением
-    def show_msg_actions(self, m: dict) -> None:
-        def react(emoji: str):
-            def handler(e):
-                new = "" if m["reaction"] == emoji else emoji
-                db.update_message(m["id"], reaction=new)
-                self.page.pop_dialog()
-                self.reload_messages()
-                self.page.update()
-            return handler
+    # ----------------------------------------------- режим выделения (как в Telegram)
+    def paint(self, mid: int) -> None:
+        ref = self.sel_refs.get(mid)
+        if not ref:
+            return
+        wrapper, check = ref
+        on = mid in self.selected
+        wrapper.bgcolor = ft.Colors.with_opacity(0.28, CYAN) if on else None
+        check.visible = bool(self.selected)
+        check.bgcolor = PINK if on else None
+        check.border = ft.Border.all(2, PINK if on else MUTED)
+        check.content = ft.Icon(ft.Icons.CHECK, size=15, color="#fff") if on else None
 
-        def edit(e):
-            self.page.pop_dialog()
+    def on_msg_long(self, mid: int) -> None:
+        """Долгое нажатие: включает режим выделения (или переключает галочку, если он уже включён)."""
+        self.toggle_sel(mid)
+
+    def on_msg_tap(self, mid: int) -> None:
+        if self.selected:
+            self.toggle_sel(mid)
+
+    def toggle_sel(self, mid: int) -> None:
+        if mid in self.selected:
+            self.selected.discard(mid)
+        else:
+            self.selected.add(mid)
+        self.update_selection_ui()
+
+    def update_selection_ui(self) -> None:
+        n = len(self.selected)
+        self.msg_list.auto_scroll = n == 0
+        for mid in list(self.sel_refs):
+            self.paint(mid)
+        self.header.visible = n == 0
+        self.sel_header.visible = n > 0
+        self.input_bar.visible = n == 0
+        self.sel_count.value = f"Выбрано: {n}"
+        m = db.get_message(next(iter(self.selected))) if n == 1 else None
+        self.btn_edit.visible = bool(m and m["kind"] != "sticker")
+        self.btn_copy.visible = bool(m and m["content"] and m["kind"] != "sticker")
+        show_react = bool(m and m["role"] == "ai")
+        self.react_bar.visible = show_react
+        if show_react and m:
+            mid = m["id"]
+            self.react_row.controls = [
+                ft.TextButton(
+                    r, on_click=lambda e, i=mid, r=r: self.set_reaction(i, r),
+                    style=ft.ButtonStyle(
+                        padding=ft.Padding.symmetric(horizontal=6, vertical=4),
+                        bgcolor=ft.Colors.with_opacity(0.45, PINK) if m["reaction"] == r else None,
+                        shape=ft.RoundedRectangleBorder(radius=20)))
+                for r in REACTIONS]
+        self.page.update()
+
+    def exit_selection(self, e=None) -> None:
+        self.selected.clear()
+        self.update_selection_ui()
+
+    def set_reaction(self, mid: int, emoji: str) -> None:
+        m = db.get_message(mid)
+        if not m:
+            return
+        db.update_message(mid, reaction="" if m["reaction"] == emoji else emoji)
+        self.replace_bubble(mid)
+        self.exit_selection()
+
+    async def sel_copy(self, e) -> None:
+        if len(self.selected) != 1:
+            return
+        m = db.get_message(next(iter(self.selected)))
+        if m and m["content"]:
+            await self.clipboard.set(m["content"])
+            self.snack("Скопировано")
+        self.exit_selection()
+
+    def sel_delete(self, e) -> None:
+        ids = list(self.selected)
+        if not ids:
+            return
+
+        def do():
+            db.delete_messages(ids)
+            self.selected.clear()
+            self.reload_messages()
+            self.update_selection_ui()
+
+        self.confirm(f"Удалить сообщений: {len(ids)}?", "Это действие нельзя отменить.", do)
+
+    def sel_edit(self, e) -> None:
+        if len(self.selected) != 1:
+            return
+        m = db.get_message(next(iter(self.selected)))
+        if m:
             self.edit_message(m)
 
-        def delete(e):
-            db.delete_message(m["id"])
-            self.page.pop_dialog()
-            self.reload_messages()
-            self.page.update()
-
-        reactions = ft.Row(
-            [ft.TextButton(r, on_click=react(r), style=ft.ButtonStyle(
-                bgcolor=ft.Colors.with_opacity(0.4, PINK) if m["reaction"] == r else None)) for r in REACTIONS],
-            alignment=ft.MainAxisAlignment.CENTER, wrap=True)
-        actions: list[ft.Control] = [reactions]
-        if m["kind"] == "text":
-            actions.append(ft.ListTile(leading=ft.Icon(ft.Icons.EDIT, color=CYAN), title=ft.Text("Редактировать"), on_click=edit))
-        actions.append(ft.ListTile(leading=ft.Icon(ft.Icons.DELETE, color=DANGER), title=ft.Text("Удалить"), on_click=delete))
-        self.page.show_dialog(ft.AlertDialog(
-            bgcolor=SURFACE, title=ft.Text("Сообщение"),
-            content=ft.Column(actions, tight=True, width=300),
-            actions=[ft.TextButton("Закрыть", on_click=lambda e: self.page.pop_dialog())]))
-
+    # ----------------------------------------------- правка сообщения + перегенерация ответа
     def edit_message(self, m: dict) -> None:
+        if self.busy:
+            self.snack("Подожди, ИИ сейчас отвечает…", True)
+            return
         tf = self.field("Текст сообщения", m["content"], multiline=True, max_lines=6)
 
-        def ok(e):
+        async def ask_regen(mid: int):
+            async def only(e):
+                self.page.pop_dialog()
+                self.replace_bubble(mid)
+                self.page.update()
+
+            async def again(e):
+                self.page.pop_dialog()
+                db.delete_messages_after(mid)
+                self.reload_messages()
+                self.page.update()
+                await self.regenerate(mid)
+
+            self.page.show_dialog(ft.AlertDialog(
+                bgcolor=SURFACE, title=ft.Text("Ответить заново?"),
+                content=ft.Text("После этого сообщения в чате есть другие. Можно только исправить текст "
+                                "или удалить всё после него, и ИИ ответит на новую версию.", color=TEXT),
+                actions=[ft.TextButton("Только изменить", on_click=only),
+                         ft.TextButton("Ответить заново", on_click=again)]))
+
+        async def ok(e):
             text = (tf.value or "").strip()
-            if text:
-                db.update_message(m["id"], content=text, edited=1)
+            if not text:
+                return
             self.page.pop_dialog()
-            self.reload_messages()
-            self.page.update()
+            mid = m["id"]
+            if text != m["content"]:
+                db.update_message(mid, content=text, edited=1)
+            self.selected.clear()
+            self.update_selection_ui()
+            if text == m["content"]:
+                return
+            if m["role"] != "user":              # правка ответа ИИ — просто меняем текст
+                self.replace_bubble(mid)
+                self.page.update()
+                return
+            later_user = any(x["role"] == "user" and x["id"] > mid for x in db.get_messages(120))
+            if not later_user:                   # это последнее сообщение — ИИ перечитывает и отвечает заново
+                db.delete_messages_after(mid)
+                self.reload_messages()
+                self.page.update()
+                await self.regenerate(mid)
+            else:
+                await ask_regen(mid)
+
+        def cancel(e):
+            self.page.pop_dialog()
+            self.exit_selection()
 
         self.page.show_dialog(ft.AlertDialog(
-            bgcolor=SURFACE, title=ft.Text("Редактирование"), content=ft.Container(tf, width=320),
-            actions=[ft.TextButton("Отмена", on_click=lambda e: self.page.pop_dialog()),
-                     ft.TextButton("Сохранить", on_click=ok)]))
+            bgcolor=SURFACE, title=ft.Text("Изменить сообщение"), content=ft.Container(tf, width=320),
+            actions=[ft.TextButton("Отмена", on_click=cancel),
+                     ft.TextButton("Сохранить", on_click=self.guarded(ok))]))
+
+    async def regenerate(self, mid: int) -> None:
+        """ИИ заново читает (изменённое) сообщение пользователя и отвечает на него."""
+        m = db.get_message(mid)
+        att = None
+        if m and m["kind"] in ("image", "video") and m["media"]:
+            p = db.ASSETS_DIR / m["media"]
+            if p.exists():
+                att = {"abs": str(p), "kind": m["kind"]}
+        await self.ai_turn(attachment=att, edited=True)
 
     # --------------------------------------------------------- вложения
     async def pick_attachment(self, e) -> None:
-        try:
-            files = await self.picker.pick_files(dialog_title="Фото или видео", file_type=ft.FilePickerFileType.MEDIA)
-        except Exception as ex:  # noqa: BLE001
-            self.snack(f"Не удалось открыть галерею: {ex}", True)
-            return
+        """Сначала выбираем тип — так система открывает именно галерею фото или видео, а не папки."""
+        def choose(kind: str):
+            async def h(ev):
+                self.page.pop_dialog()
+                await self.do_pick(kind)
+            return self.guarded(h)
+
+        self.page.show_dialog(ft.AlertDialog(
+            bgcolor=SURFACE, title=ft.Text("Что отправить?"),
+            content=ft.Column([
+                ft.ListTile(leading=ft.Icon(ft.Icons.PHOTO, color=PINK), title=ft.Text("Фото из галереи"), on_click=choose("image")),
+                ft.ListTile(leading=ft.Icon(ft.Icons.VIDEOCAM, color=CYAN), title=ft.Text("Видео из галереи"), on_click=choose("video")),
+            ], tight=True, width=300),
+            actions=[ft.TextButton("Отмена", on_click=lambda ev: self.page.pop_dialog())]))
+
+    async def do_pick(self, kind: str) -> None:
+        ftype = ft.FilePickerFileType.IMAGE if kind == "image" else ft.FilePickerFileType.VIDEO
+        files = await self.picker.pick_files(
+            dialog_title="Выбери фото" if kind == "image" else "Выбери видео",
+            file_type=ftype, with_data=(kind == "image"))
         if not files:
             return
-        f = files[0]
-        src = f.path
-        kind = ai_engine.media_kind(f.name or src or "")
-        if not src or not kind:
-            self.snack("Поддерживаются только фото и видео.", True)
-            return
-        try:
-            rel = await asyncio.to_thread(db.import_file, src, "media", "m_")
-        except OSError as ex:
-            self.snack(f"Не удалось прочитать файл: {ex}", True)
-            return
+        rel = await self.import_picked(files[0], "media", "m_")
         self.pending = {"rel": rel, "abs": str(db.ASSETS_DIR / rel), "kind": kind}
         self.render_attachment()
 
@@ -514,8 +760,9 @@ class App:
             self.attach_row.visible = False
         else:
             kind = self.pending["kind"]
-            preview = (ft.Image(src=self.pending["rel"], width=48, height=48, border_radius=8, fit=ft.BoxFit.COVER)
-                       if kind == "image" else ft.Icon(ft.Icons.VIDEOCAM, color=CYAN, size=32))
+            preview = (self.pic(self.pending["rel"], width=48, height=48, border_radius=8, fit=ft.BoxFit.COVER)
+                       if kind == "image" else None) or ft.Icon(
+                ft.Icons.PHOTO if kind == "image" else ft.Icons.VIDEOCAM, color=CYAN, size=32)
             self.attach_row.content = ft.Container(
                 bgcolor=SURFACE2, border_radius=12, padding=6,
                 content=ft.Row([preview,
@@ -552,7 +799,8 @@ class App:
         self.add_bubble(m)
         await self.ai_turn(attachment=att)
 
-    async def ai_turn(self, attachment: dict | None = None, checkin_hours: float | None = None) -> None:
+    async def ai_turn(self, attachment: dict | None = None, checkin_hours: float | None = None,
+                      edited: bool = False) -> None:
         """Один ход ИИ: «печатает…», запрос к Gemini, разбор ответа, сохранение в БД."""
         self.busy = True
         self.status_text.value = "печатает…"
@@ -569,7 +817,7 @@ class App:
             else:
                 parsed = await asyncio.to_thread(
                     ai_engine.reply, self.s,
-                    {"path": attachment["abs"], "kind": attachment["kind"]} if attachment else None)
+                    {"path": attachment["abs"], "kind": attachment["kind"]} if attachment else None, edited)
             # реалистичная задержка «печатает…» (зависит от длины ответа)
             target = min(3.5, 0.7 + 0.03 * len(parsed.text))
             await asyncio.sleep(max(0.0, target - (time.time() - t0)))
@@ -778,7 +1026,16 @@ class App:
         s = self.s
         # ---- ключ ----
         key = self.field("API-ключ Gemini", s.get("api_key", ""), password=True, can_reveal_password=True)
-        model = self.field("Модель", s.get("model", ""), hint_text="например gemini-3.8-flash")
+        opts = list(MODEL_CHOICES)
+        if s.get("model") and s["model"] not in [k for k, _ in opts]:
+            opts.append((s["model"], s["model"]))
+
+        def model_changed(e):
+            s["model"] = e.control.value
+            self.save()
+
+        model = ft.Dropdown(value=s.get("model"), label="Модель Gemini", options=[ft.DropdownOption(key=k, text=t) for k, t in opts],
+                            on_select=model_changed, border_radius=12, filled=True, bgcolor=SURFACE2)
         key_res = ft.Text("", size=13)
 
         async def check(e):
@@ -811,16 +1068,17 @@ class App:
         # ---- аватарки ----
         def avatar_pick(who: str):
             async def h(e):
-                files = await self.picker.pick_files(dialog_title="Выбери фото", file_type=ft.FilePickerFileType.IMAGE)
-                if not files or not files[0].path:
+                files = await self.picker.pick_files(dialog_title="Выбери фото", file_type=ft.FilePickerFileType.IMAGE,
+                                                     with_data=True)
+                if not files:
                     return
                 field = "ai_avatar" if who == "ai" else "user_avatar"
                 old = s.get(field, "")
-                s[field] = await asyncio.to_thread(db.import_file, files[0].path, "avatars", f"{who}_")
+                s[field] = await self.import_picked(files[0], "avatars", f"{who}_")
                 db.remove_asset(old)
                 self.save()
                 self.render_tab()
-            return h
+            return self.guarded(h)
 
         def avatar_reset(who: str):
             def h(e):
@@ -846,13 +1104,14 @@ class App:
         font_label = ft.Text(f"Текущий: {Path(s['font']).name}" if s.get("font") else "Текущий: стандартный",
                              color=MUTED, size=12)
 
+        @self.guarded
         async def pick_font(e):
             files = await self.picker.pick_files(dialog_title="Выбери файл шрифта (.ttf / .otf)",
                                                  file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=["ttf", "otf"])
-            if not files or not files[0].path:
+            if not files:
                 return
             old = s.get("font", "")
-            s["font"] = await asyncio.to_thread(db.import_file, files[0].path, "fonts", "font_")
+            s["font"] = await self.import_picked(files[0], "fonts", "font_")
             db.remove_asset(old)
             self.save()
             self.apply_theme()
@@ -878,12 +1137,14 @@ class App:
                 self.render_tab()
             return h
 
+        @self.guarded
         async def pick_wall(e):
-            files = await self.picker.pick_files(dialog_title="Выбери обои", file_type=ft.FilePickerFileType.IMAGE)
-            if not files or not files[0].path:
+            files = await self.picker.pick_files(dialog_title="Выбери обои", file_type=ft.FilePickerFileType.IMAGE,
+                                                 with_data=True)
+            if not files:
                 return
             old = (s.get("wallpaper") or {}).get("src", "")
-            rel = await asyncio.to_thread(db.import_file, files[0].path, "wallpapers", "wp_")
+            rel = await self.import_picked(files[0], "wallpapers", "wp_")
             db.remove_asset(old)
             s["wallpaper"] = {"type": "image", "idx": 0, "src": rel}
             self.save()
@@ -897,49 +1158,93 @@ class App:
                 border=ft.Border.all(2.5, PINK if (wp.get("type") == "gradient" and wp.get("idx") == i) else "transparent"))
             for i, (name, cols) in enumerate(WALLPAPERS)], wrap=True, spacing=8, run_spacing=8)
 
-        # ---- стикеры ----
-        stickers_col = ft.Column(spacing=6, tight=True)
+        # ---- стикеры (сгруппированы по эмоциям, у каждого кнопки «изменить» / «удалить») ----
+        stickers_col = ft.Column(spacing=14, tight=True)
+
+        def tag_dialog(title: str, default_tag: str, on_ok):
+            dd = ft.Dropdown(value=default_tag if default_tag in PRESET_TAGS else None, label="Эмоция",
+                             options=[ft.DropdownOption(key=t, text=t) for t in PRESET_TAGS],
+                             border_radius=12, filled=True, bgcolor=SURFACE2)
+            custom = self.field("Или свой тег", default_tag if default_tag and default_tag not in PRESET_TAGS else "")
+
+            async def ok(e):
+                tag = (custom.value or "").strip().lower() or (dd.value or "")
+                if not tag:
+                    return
+                self.page.pop_dialog()
+                r = on_ok(tag)
+                if asyncio.iscoroutine(r):
+                    await r
+
+            self.page.show_dialog(ft.AlertDialog(
+                bgcolor=SURFACE, title=ft.Text(title),
+                content=ft.Container(ft.Column([dd, custom], tight=True, spacing=12), width=320),
+                actions=[ft.TextButton("Отмена", on_click=lambda e: self.page.pop_dialog()),
+                         ft.TextButton("Готово", on_click=self.guarded(ok))]))
+
+        def sticker_tile(st: dict) -> ft.Control:
+            def rm(e):
+                db.delete_sticker(st["id"])
+                refresh_stickers()
+                self.page.update()
+
+            def edit(e):
+                def apply(tag: str):
+                    db.update_sticker_tag(st["id"], tag)
+                    refresh_stickers()
+                    self.page.update()
+                tag_dialog("Изменить тег стикера", st["tag"], apply)
+
+            im = self.pic(st["path"], width=64, height=64, fit=ft.BoxFit.CONTAIN) or ft.Icon(ft.Icons.BROKEN_IMAGE, color=MUTED)
+            return ft.Column([
+                ft.Container(im, width=76, height=76, bgcolor=SURFACE2, border_radius=14, padding=4,
+                             alignment=ft.Alignment.CENTER),
+                ft.Row([ft.IconButton(ft.Icons.EDIT_OUTLINED, icon_size=18, icon_color=CYAN, tooltip="Изменить тег", on_click=edit),
+                        ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_size=18, icon_color=DANGER, tooltip="Удалить", on_click=rm)],
+                       spacing=0, alignment=ft.MainAxisAlignment.CENTER),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=2, width=84)
 
         def refresh_stickers():
             stickers_col.controls.clear()
+            groups: dict[str, list[dict]] = {}
             for st in db.get_stickers():
-                def rm(e, sid=st["id"]):
-                    db.delete_sticker(sid)
-                    refresh_stickers()
-                    self.page.update()
-                stickers_col.controls.append(ft.Row([
-                    ft.Image(src=st["path"], width=44, height=44, fit=ft.BoxFit.CONTAIN),
-                    ft.Container(ft.Text(st["tag"], color=TEXT), bgcolor=SURFACE2, border_radius=10,
-                                 padding=ft.Padding.symmetric(horizontal=10, vertical=4), expand=True),
-                    ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_color=DANGER, on_click=rm)], spacing=8))
+                groups.setdefault(st["tag"], []).append(st)
+            for tag in sorted(groups):
+                items = groups[tag]
+                header = ft.Row([
+                    ft.Container(ft.Text(tag, weight=ft.FontWeight.BOLD, color="#fff", size=13),
+                                 gradient=ft.LinearGradient(colors=[PINK, PURPLE]), border_radius=12,
+                                 padding=ft.Padding.symmetric(horizontal=12, vertical=4)),
+                    ft.Text(f"{len(items)} шт.", color=MUTED, size=12, expand=True),
+                    ft.IconButton(ft.Icons.ADD_PHOTO_ALTERNATE, icon_color=PINK, tooltip="Добавить в эту группу",
+                                  on_click=lambda e, t=tag: self.page.run_task(add_stickers, t)),
+                ])
+                stickers_col.controls.append(ft.Column(
+                    [header, ft.Row([sticker_tile(st) for st in items], wrap=True, spacing=8, run_spacing=4)], spacing=6))
             if not stickers_col.controls:
                 stickers_col.controls.append(ft.Text("Стикеров пока нет. Добавь картинки и дай им теги эмоций.",
                                                      color=MUTED, size=12))
 
-        async def add_stickers(e):
+        @self.guarded
+        async def add_stickers(preset=None):
+            if not isinstance(preset, str):
+                preset = None
             files = await self.picker.pick_files(dialog_title="Выбери стикеры", file_type=ft.FilePickerFileType.IMAGE,
-                                                 allow_multiple=True)
-            paths = [f.path for f in (files or []) if f.path]
-            if not paths:
+                                                 allow_multiple=True, with_data=True)
+            if not files:
                 return
-            dd = ft.Dropdown(value=PRESET_TAGS[0], label="Эмоция", options=[ft.DropdownOption(key=t, text=t) for t in PRESET_TAGS],
-                             border_radius=12, filled=True, bgcolor=SURFACE2)
-            custom = self.field("Или свой тег (необязательно)")
 
-            async def ok(e):
-                tag = (custom.value or "").strip().lower() or (dd.value or PRESET_TAGS[0])
-                self.page.pop_dialog()
-                for pth in paths:
-                    rel = await asyncio.to_thread(db.import_file, pth, "stickers", "st_")
+            async def add_all(tag: str):
+                for f in files:
+                    rel = await self.import_picked(f, "stickers", "st_")
                     db.add_sticker(rel, tag)
                 refresh_stickers()
                 self.page.update()
 
-            self.page.show_dialog(ft.AlertDialog(
-                bgcolor=SURFACE, title=ft.Text(f"Тег для стикеров ({len(paths)} шт.)"),
-                content=ft.Container(ft.Column([dd, custom], tight=True, spacing=12), width=320),
-                actions=[ft.TextButton("Отмена", on_click=lambda e: self.page.pop_dialog()),
-                         ft.TextButton("Добавить", on_click=ok)]))
+            if preset:
+                await add_all(preset)
+            else:
+                tag_dialog(f"Тег для стикеров ({len(files)} шт.)", PRESET_TAGS[0], add_all)
 
         refresh_stickers()
 
