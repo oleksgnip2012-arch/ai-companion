@@ -1,6 +1,8 @@
 
 name: Build Android APK
-
+      - name: Prepare icon
+        run: |
+          if [ -f icon.png ]; then mkdir -p assets && cp icon.png assets/icon.png; fi
 on:
   push:
     branches: [main, master]
