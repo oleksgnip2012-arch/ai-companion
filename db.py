@@ -51,6 +51,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "user_avatar": "",
     "font": "",            # относительный путь к .ttf внутри assets
     "wallpaper": {"type": "gradient", "idx": 0, "src": ""},
+    "bubble_style": "decor",   # decor | neon
     # --- личность ---
     "psychotype": "Обычная",
     "flirt": 20,           # 0..100
