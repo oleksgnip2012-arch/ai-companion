@@ -43,7 +43,8 @@ _lock = threading.RLock()
 DEFAULT_SETTINGS: dict[str, Any] = {
     # --- профиль ---
     "api_key": "",
-    "model": "gemini-3.8-flash",
+    "model": "gemini-3.5-flash-lite",   # лёгкая модель: реже «занята», выше лимиты
+    "settings_ver": 2,
     "ai_name": "Лика",
     "user_name": "",
     "ai_avatar": "",       # относительный путь внутри assets
@@ -76,6 +77,13 @@ def load_settings() -> dict[str, Any]:
     merged = {**DEFAULT_SETTINGS, **data}
     if not isinstance(merged.get("wallpaper"), dict):
         merged["wallpaper"] = dict(DEFAULT_SETTINGS["wallpaper"])
+    # Миграция v2: переводим старую тяжёлую модель по умолчанию на лёгкую.
+    if int(data.get("settings_ver", 1)) < 2:
+        if data.get("model") in (None, "", "gemini-3.8-flash", "gemini-2.5-flash"):
+            merged["model"] = DEFAULT_SETTINGS["model"]
+        merged["settings_ver"] = 2
+        if data:
+            save_settings(merged)
     return merged
 
 
@@ -181,6 +189,22 @@ def delete_message(mid: int) -> None:
         c.execute("DELETE FROM messages WHERE id=?", (mid,))
 
 
+def delete_messages(ids: list[int]) -> None:
+    if not ids:
+        return
+    with _lock, _conn() as c:
+        c.executemany("DELETE FROM messages WHERE id=?", [(i,) for i in ids])
+
+
+def delete_messages_after(mid: int, only_role: str | None = None) -> None:
+    """Удаляет все сообщения новее `mid` (опционально только указанной роли)."""
+    with _lock, _conn() as c:
+        if only_role:
+            c.execute("DELETE FROM messages WHERE id>? AND role=?", (mid, only_role))
+        else:
+            c.execute("DELETE FROM messages WHERE id>?", (mid,))
+
+
 def clear_messages() -> None:
     with _lock, _conn() as c:
         c.execute("DELETE FROM messages")
@@ -233,6 +257,11 @@ def get_stickers() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def update_sticker_tag(sid: int, tag: str) -> None:
+    with _lock, _conn() as c:
+        c.execute("UPDATE stickers SET tag=? WHERE id=?", (tag.strip().lower(), sid))
+
+
 def delete_sticker(sid: int) -> None:
     with _lock, _conn() as c:
         row = c.execute("SELECT path FROM stickers WHERE id=?", (sid,)).fetchone()
@@ -276,17 +305,42 @@ def set_closeness(value: float) -> None:
 # ----------------------------------------------------------------------------
 # Файлы пользователя
 # ----------------------------------------------------------------------------
+_MAX_SIDE = {"avatars": 512, "stickers": 512, "wallpapers": 1600, "media": 1600}
+
+
+def _copy_shrunk(src: Path, dst: Path, subdir: str) -> None:
+    """Копирует файл; картинки по возможности уменьшает (если в сборке есть Pillow)."""
+    ext = src.suffix.lower()
+    if ext in (".jpg", ".jpeg", ".png", ".webp") and subdir in _MAX_SIDE:
+        try:
+            from PIL import Image, ImageOps  # необязательная зависимость
+
+            with Image.open(src) as im:
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((_MAX_SIDE[subdir], _MAX_SIDE[subdir]))
+                if ext == ".png":
+                    im.save(dst, "PNG", optimize=True)
+                elif ext == ".webp":
+                    im.save(dst, "WEBP", quality=88)
+                else:
+                    im.convert("RGB").save(dst, "JPEG", quality=88)
+            return
+        except Exception:  # noqa: BLE001 — любая проблема: просто копируем как есть
+            pass
+    shutil.copyfile(src, dst)
+
+
 def import_file(src_path: str, subdir: str, prefix: str = "") -> str:
     """
     Копирует файл пользователя в assets/<subdir>/ под уникальным именем и
-    возвращает относительный путь («subdir/имя»), пригодный для ft.Image(src=...).
-    Уникальное имя нужно, чтобы Flutter не показывал старую картинку из кэша.
+    возвращает относительный путь («subdir/имя»).
+    Уникальное имя нужно, чтобы не показывалась старая картинка из кэша.
     """
     src = Path(src_path)
     ext = src.suffix.lower() or ".bin"
     name = f"{prefix}{int(time.time() * 1000)}{ext}"
     dst = ASSETS_DIR / subdir / name
-    shutil.copyfile(src, dst)
+    _copy_shrunk(src, dst, subdir)
     return f"{subdir}/{name}"
 
 
