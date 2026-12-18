@@ -32,7 +32,7 @@ import db
 from prompt_builder import build_idea_prompt, build_system_prompt
 
 # Если выбранная модель недоступна (404/не найдена) — пробуем эти по очереди.
-FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 MAX_INLINE_IMAGE = 15 * 1024 * 1024     # 15 МБ — фото отправляем «inline»
 MAX_VIDEO = 100 * 1024 * 1024           # 100 МБ — лимит приложения для видео
@@ -112,6 +112,8 @@ def _humanize(e: Exception) -> str:
         return "API-ключ не подходит. Проверь его во вкладке «Профиль»." + tech
     if "429" in low or "quota" in low or "resource_exhausted" in low:
         return "Превышен лимит запросов Gemini. Подожди минуту и попробуй снова." + tech
+    if _is_busy_error(low) and "api key" not in low:
+        return "Модель сейчас перегружена. Попробуй ещё раз через минуту." + tech
     if "location is not supported" in low or "user location" in low:
         return "Gemini API недоступен в твоём регионе (попробуй VPN)." + tech
     if "permission" in low or "403" in low:
@@ -159,8 +161,8 @@ def _msg_to_text(m: dict) -> str:
     elif kind == "sticker":
         txt = f"[ты отправила стикер: {txt}]"
     if m.get("reaction"):
-        who = "собеседник" if m["role"] == "ai" else "ты"
-        txt += f"\n(реакция на это сообщение от {who}: {m['reaction']})"
+        if m["role"] == "ai":
+            txt += f"\n(собеседник поставил реакцию на это твоё сообщение: {m['reaction']})"
     return txt
 
 
@@ -234,42 +236,57 @@ def _prepare_media_part(client: genai.Client, abs_path: Path, kind: str) -> Any:
 # ----------------------------------------------------------------------------
 # Основной вызов
 # ----------------------------------------------------------------------------
+def _is_busy_error(low: str) -> bool:
+    return any(w in low for w in ("503", "unavailable", "overloaded", "high demand", "try again later", "500", "internal"))
+
+
 def _generate(client: genai.Client, model: str, contents: list, system: str,
               temperature: float = 1.0, max_tokens: int = 700) -> str:
-    """generate_content с перебором моделей-запасных при 404."""
+    """
+    generate_content с автоматическим запасным планом: если модель «занята» (503/429) или не найдена (404),
+    сначала пробуем ещё раз, затем переходим к следующей модели из списка.
+    """
     models = [model] + [m for m in FALLBACK_MODELS if m != model]
     last: Exception | None = None
     for mdl in models:
-        try:
-            resp = client.models.generate_content(
-                model=mdl,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system,
-                    temperature=temperature,
-                    max_output_tokens=max_tokens,
-                ),
-            )
-            text = (resp.text or "").strip()
-            if not text:
-                fb = getattr(resp, "prompt_feedback", None)
-                if fb and getattr(fb, "block_reason", None):
-                    raise AIError("Это сообщение отклонено фильтрами безопасности Gemini. "
-                                  "Попробуй перефразировать.")
-                raise AIError("Модель вернула пустой ответ. Попробуй ещё раз.")
-            return text
-        except AIError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            last = e
-            low = str(e).lower()
-            if "404" in low or "not found" in low:
-                continue  # пробуем следующую модель
-            raise AIError(_humanize(e)) from e
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=mdl,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system,
+                        temperature=temperature,
+                        max_output_tokens=max_tokens,
+                    ),
+                )
+                text = (resp.text or "").strip()
+                if not text:
+                    fb = getattr(resp, "prompt_feedback", None)
+                    if fb and getattr(fb, "block_reason", None):
+                        raise AIError("Это сообщение отклонено фильтрами безопасности Gemini. "
+                                      "Попробуй перефразировать.")
+                    raise AIError("Модель вернула пустой ответ. Попробуй ещё раз.")
+                return text
+            except AIError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                last = e
+                low = str(e).lower()
+                if "404" in low or "not found" in low:
+                    break                      # модели нет — сразу следующая
+                if "429" in low or "quota" in low or "resource_exhausted" in low:
+                    break                      # лимит этой модели — следующая
+                if _is_busy_error(low):
+                    if attempt == 0:
+                        time.sleep(1.5)        # модель занята — одна быстрая повторная попытка
+                        continue
+                    break
+                raise AIError(_humanize(e)) from e
     raise AIError(_humanize(last) if last else "Не удалось получить ответ.")
 
 
-def reply(settings: dict, attachment: dict | None = None) -> ParsedReply:
+def reply(settings: dict, attachment: dict | None = None, edited: bool = False) -> ParsedReply:
     """
     Генерирует ответ ИИ на текущее состояние чата.
 
@@ -281,6 +298,11 @@ def reply(settings: dict, attachment: dict | None = None) -> ParsedReply:
     contents = build_contents(history)
     if not contents:
         contents = [types.Content(role="user", parts=[types.Part.from_text(text="Привет!")])]
+
+    if edited and contents and contents[-1].role == "user":
+        contents[-1].parts[0].text += (  # type: ignore[index]
+            "\n[системная пометка: собеседник только что отредактировал это своё сообщение. "
+            "Ответь на новую версию так, будто прежнего ответа не было, и не упоминай правку.]")
 
     if attachment:
         part = _prepare_media_part(client, Path(attachment["path"]), attachment["kind"])
@@ -334,3 +356,4 @@ def ideas(settings: dict) -> list[str]:
     )
     lines = [re.sub(r"^[\-\*\d\.\)\s«\"]+|[»\"]+$", "", ln).strip() for ln in raw.splitlines()]
     return [ln for ln in lines if ln][:4]
+
