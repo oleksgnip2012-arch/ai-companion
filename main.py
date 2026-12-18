@@ -326,6 +326,11 @@ class App:
         if self.s.get("api_key"):
             p.run_task(self.maybe_checkin)
 
+    def set_nav_visible(self, visible: bool) -> None:
+        """Пока открыта клавиатура, нижнее меню скрыто — больше места для чата."""
+        self.nav.visible = visible
+        self.page.update()
+
     async def on_nav(self, e) -> None:
         self.tab = int(e.control.selected_index)
         self.render_tab()
@@ -336,15 +341,17 @@ class App:
 
     # ============================================================== ЧАТ
     def wallpaper_layer(self) -> ft.Control:
+        """Обои. left/top/right/bottom=0 жёстко привязывают слой к краям области чата,
+        поэтому он всегда занимает ровно её размер (в том числе при открытой клавиатуре)."""
         wp = self.s.get("wallpaper") or {}
         data = self.img_data(wp.get("src", "")) if wp.get("type") == "image" else None
         if data:
             return ft.Stack([
-                ft.Image(src=data, fit=ft.BoxFit.COVER, expand=True),
-                ft.Container(expand=True, bgcolor=ft.Colors.with_opacity(0.5, "#000000")),
-            ], expand=True)
+                ft.Image(src=data, fit=ft.BoxFit.COVER, left=0, top=0, right=0, bottom=0),
+                ft.Container(bgcolor=ft.Colors.with_opacity(0.5, "#000000"), left=0, top=0, right=0, bottom=0),
+            ], left=0, top=0, right=0, bottom=0)
         idx = int(wp.get("idx", 0)) % len(WALLPAPERS)
-        return ft.Container(expand=True, gradient=ft.LinearGradient(
+        return ft.Container(left=0, top=0, right=0, bottom=0, gradient=ft.LinearGradient(
             begin=ft.Alignment.TOP_CENTER, end=ft.Alignment.BOTTOM_CENTER, colors=WALLPAPERS[idx][1]))
 
     def build_chat(self) -> ft.Control:
@@ -359,7 +366,8 @@ class App:
             hint_text="Напиши сообщение…", hint_style=ft.TextStyle(color=MUTED), color=TEXT,
             multiline=True, min_lines=1, max_lines=4, expand=True, filled=True, bgcolor=SURFACE2,
             border_radius=22, border_color="transparent", focused_border_color=CYAN,
-            content_padding=ft.Padding.symmetric(horizontal=16, vertical=10), on_submit=self.on_send)
+            content_padding=ft.Padding.symmetric(horizontal=16, vertical=10), on_submit=self.on_send,
+            on_focus=lambda e: self.set_nav_visible(False), on_blur=lambda e: self.set_nav_visible(True))
         self.attach_row = ft.Container(visible=False)
 
         # --- обычная шапка ---
@@ -413,7 +421,8 @@ class App:
         )
 
         self.disclaimer = ft.Container(
-            expand=True, visible=not self.s.get("disclaimer_accepted"),
+            visible=not self.s.get("disclaimer_accepted"),
+            left=0, top=0, right=0, bottom=0,
             bgcolor=ft.Colors.with_opacity(0.8, "#000000"), alignment=ft.Alignment.CENTER, padding=24,
             content=ft.Container(
                 bgcolor=SURFACE, border_radius=22, padding=22,
@@ -432,7 +441,8 @@ class App:
         self.reload_messages()
         return ft.Stack([
             self.wallpaper_layer(),
-            ft.Column([self.header, self.sel_header, self.msg_list, self.react_bar, self.input_bar], spacing=0, expand=True),
+            ft.Column([self.header, self.sel_header, self.msg_list, self.react_bar, self.input_bar], spacing=0,
+                      left=0, top=0, right=0, bottom=0),
             self.disclaimer,
         ], expand=True)
 
